@@ -148,7 +148,27 @@ st.markdown("""
 - Relacionamento AP x AR e cálculo da diferença: **AP + AR**.
 - Classificação do resultado pelas regras ID757 e geração do TXT final.
 """)
-with st.expander("Ver regras de classificação ID757", expanded=True):
+# Destaca o título do painel de regras sem alterar seu conteúdo.
+st.markdown("""
+<style>
+div[data-testid="stExpander"] details summary {
+    background-color: #eaf2ff;
+    border-left: 5px solid #1565c0;
+    border-radius: 6px;
+    padding: 14px 16px;
+}
+div[data-testid="stExpander"] details summary p {
+    font-size: 19px !important;
+    font-weight: 800 !important;
+    color: #123d70 !important;
+}
+@media (prefers-color-scheme: dark) {
+    div[data-testid="stExpander"] details summary { background-color: #18304b; }
+    div[data-testid="stExpander"] details summary p { color: #e1efff !important; }
+}
+</style>
+""", unsafe_allow_html=True)
+with st.expander("📋 VER REGRAS DE CLASSIFICAÇÃO ID757", expanded=True):
     st.markdown("""
 **1. Existe AR, mas o saldo AP é zero**
 
