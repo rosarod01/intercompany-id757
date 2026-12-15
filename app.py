@@ -142,14 +142,36 @@ st.subheader("3. Processamento")
 st.markdown("""
 **O aplicativo executará automaticamente:**
 
-- Leitura dos arquivos FBL1H e FBL5H.
-- Tratamento dos números das notas fiscais.
-- Agrupamento dos documentos AP e AR.
-- Soma dos valores em moeda da empresa (`CURRVAL_10`).
-- Relacionamento entre as duas bases.
-- Cálculo das diferenças.
-- Aplicação das regras de conciliação ID757.
-- Geração do arquivo TXT final.
+- Leitura dos arquivos FBL1H (AP) e FBL5H (AR), em TXT ou ZIP.
+- Padronização das notas fiscais e agrupamento por NF.
+- Soma dos valores em moeda da empresa (`CURRVAL_10`) em cada lado.
+- Relacionamento AP x AR e cálculo da diferença: **AP + AR**.
+- Classificação do resultado pelas regras ID757 e geração do TXT final.
+""")
+with st.expander("Ver regras de classificação ID757", expanded=True):
+    st.markdown("""
+**1. Existe AR, mas o saldo AP é zero**
+
+- Documento AR do tipo **RV** com mais de **30 dias** entre a data-base e a data de lançamento AR: **FNE | Meses anteriores |**.
+- Documento AR do tipo **RV** com até **30 dias**: **FNE | Mes Corrente |**.
+- Documento AR de outro tipo: **Backlog de carteira**.
+
+**2. Saldo AP igual a zero e saldo AR igual a zero**
+
+- **NF Estornada**.
+
+**3. Existe AP, mas o saldo AR é zero**
+
+- NF AP identificada como **Backlog Carteira AP**: **Backlog de carteira**.
+- Saldo AP **positivo**: **Devolução em aberto**.
+- Saldo AP **negativo**: **Contas a pagar em aberto**.
+
+**4. Existem saldos AP e AR**
+
+- Diferença absoluta **menor que 0,01**: **Aguardando recebimento | Pagamento**.
+- Nos demais casos: **Diferença de Preço**.
+
+**Critérios de cálculo:** os totais por NF são arredondados para **1 casa decimal** e a diferença AP + AR é arredondada para **0 casas decimais**, conforme o motor atual. As condições são avaliadas na ordem acima. O prazo de 30 dias é contado a partir da data-base selecionada, não pelo mês-calendário.
 """)
 if st.button("Executar conciliação", type="primary", use_container_width=True):
     if not ap or not ar:
