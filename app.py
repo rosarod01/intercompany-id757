@@ -1,144 +1,174 @@
 # -*- coding: utf-8 -*-
-"""Interface Streamlit para o motor de conciliacao ID757 (sem alterar suas regras)."""
+"""Streamlit ID757: upload TXT/ZIP, run the unchanged reconciliation engine."""
 import os
 import sys
-import subprocess
-import tempfile
 import time
+import zipfile
+import tempfile
+import subprocess
 from pathlib import Path
 from datetime import date
 
 import streamlit as st
 
 st.set_page_config(page_title="Conciliação Intercompany ID757", page_icon="📊", layout="wide")
-PASTA_APP = Path(__file__).resolve().parent
-SCRIPT_PROCESSAMENTO = PASTA_APP / "conciliacao_id757.py"
-BLOCO = 1024 * 1024
+ROOT = Path(__file__).resolve().parent
+ENGINE = ROOT / "conciliacao_id757.py"
+CHUNK = 1024 * 1024
+MAX_UNCOMPRESSED_MB = 1200  # per file, adjustable for authorized environments
+MAX_RATIO = 250
 TIMEOUT = 1800
-LOG_LIMITE = 30000
+LOG_TAIL = 30000
 
 
-def tamanho_legivel(n):
-    mb = n / (1024 ** 2)
-    return f"{mb / 1024:.2f} GB" if mb >= 1024 else f"{mb:.2f} MB"
+def size_text(n):
+    return f"{n / (1024 ** 3):.2f} GB" if n >= 1024 ** 3 else f"{n / (1024 ** 2):.2f} MB"
 
 
-def copiar_upload(upload, destino):
-    upload.seek(0)
-    with open(destino, "wb") as saida:
-        while True:
-            bloco = upload.read(BLOCO)
-            if not bloco:
-                break
-            saida.write(bloco)
-    upload.seek(0)
-
-
-def ultimas_linhas_log(caminho):
-    if not caminho.exists():
-        return "Nenhum log disponível."
-    with open(caminho, "rb") as f:
+def tail_log(path):
+    if not path.exists():
+        return "Log indisponível."
+    with path.open("rb") as f:
         f.seek(0, os.SEEK_END)
-        f.seek(max(0, f.tell() - LOG_LIMITE))
+        f.seek(max(0, f.tell() - LOG_TAIL))
         return f.read().decode("utf-8", errors="replace")
 
 
-def limpar_anterior():
-    antigo = st.session_state.get("diretorio_execucao")
-    if antigo is not None:
-        try:
-            antigo.cleanup()
-        except OSError:
-            pass
-    for chave in ("diretorio_execucao", "resultado", "nome_resultado", "log", "segundos"):
-        st.session_state[chave] = None
+def copy_limited(source, dest, limit_bytes):
+    total = 0
+    with dest.open("wb") as out:
+        while True:
+            block = source.read(CHUNK)
+            if not block:
+                break
+            total += len(block)
+            if total > limit_bytes:
+                raise ValueError(f"Arquivo descompactado excede {size_text(limit_bytes)}.")
+            out.write(block)
+    return total
 
 
-def executar(ap, ar, data_base):
-    limpar_anterior()
-    diretorio = tempfile.TemporaryDirectory(prefix="id757_")
-    st.session_state.diretorio_execucao = diretorio
-    pasta = Path(diretorio.name)
-    arquivo_ap = pasta / "FBL1H.txt"
-    arquivo_ar = pasta / "FBL5H.txt"
-    prefixo_saida = pasta / "Conciliacao_ID757"
-    log_path = pasta / "processamento.log"
-    copiar_upload(ap, arquivo_ap)
-    copiar_upload(ar, arquivo_ar)
-    comando = [sys.executable, "-u", str(SCRIPT_PROCESSAMENTO),
-               "--ap", str(arquivo_ap), "--ar", str(arquivo_ar),
-               "--data", data_base.strftime("%d/%m/%Y"),
-               "--saida", str(prefixo_saida)]
-    inicio = time.monotonic()
-    with open(log_path, "wb") as log_file:
-        processo = subprocess.run(comando, stdout=log_file, stderr=subprocess.STDOUT,
-                                  cwd=str(PASTA_APP), timeout=TIMEOUT, check=False)
-    st.session_state.log = ultimas_linhas_log(log_path)
-    if processo.returncode != 0:
-        raise RuntimeError(f"Processamento terminou com código {processo.returncode}.\n\n{st.session_state.log}")
-    resultado = Path(str(prefixo_saida) + ".txt")
-    if not resultado.is_file() or resultado.stat().st_size == 0:
-        raise RuntimeError("O motor não gerou um TXT válido.\n\n" + st.session_state.log)
-    st.session_state.resultado = str(resultado)
-    st.session_state.nome_resultado = f"Conciliacao_ID757_{data_base:%Y%m%d}.txt"
-    st.session_state.segundos = time.monotonic() - inicio
+def prepare_upload(upload, dest, label):
+    """Extract one TXT from a ZIP, or copy TXT, without getvalue()."""
+    limit = MAX_UNCOMPRESSED_MB * 1024 * 1024
+    upload.seek(0)
+    try:
+        if upload.name.lower().endswith(".zip"):
+            with zipfile.ZipFile(upload) as archive:
+                candidates = [i for i in archive.infolist()
+                              if not i.is_dir() and i.filename.lower().endswith(".txt")
+                              and not Path(i.filename).name.startswith("__MACOSX")]
+                if len(candidates) != 1:
+                    raise ValueError(f"{label}: ZIP deve conter exatamente um TXT (encontrados: {len(candidates)}).")
+                info = candidates[0]
+                if info.flag_bits & 0x1:
+                    raise ValueError(f"{label}: ZIP protegido por senha não é aceito.")
+                if info.file_size > limit:
+                    raise ValueError(f"{label}: TXT excede {MAX_UNCOMPRESSED_MB} MB após descompactar.")
+                if info.file_size > MAX_RATIO * max(1, info.compress_size):
+                    raise ValueError(f"{label}: taxa de compactação incomum; arquivo recusado por segurança.")
+                with archive.open(info) as source:
+                    n = copy_limited(source, dest, limit)
+                return f"{label}: ZIP extraído ({size_text(n)} de TXT)."
+        elif upload.name.lower().endswith(".txt"):
+            n = copy_limited(upload, dest, limit)
+            return f"{label}: TXT recebido ({size_text(n)})."
+        else:
+            raise ValueError(f"{label}: envie .txt ou .zip.")
+    except (zipfile.BadZipFile, EOFError) as exc:
+        raise ValueError(f"{label}: ZIP inválido ou incompleto.") from exc
+    finally:
+        upload.seek(0)
 
 
-for chave in ("diretorio_execucao", "resultado", "nome_resultado", "log", "segundos"):
-    if chave not in st.session_state:
-        st.session_state[chave] = None
+def clear_previous():
+    folder = st.session_state.get("workdir")
+    if folder is not None:
+        folder.cleanup()
+    for key in ("workdir", "result_path", "result_name", "log", "duration"):
+        st.session_state[key] = None
+
+
+def run_engine(ap, ar, analysis_date):
+    clear_previous()
+    tmp = tempfile.TemporaryDirectory(prefix="id757_")
+    st.session_state.workdir = tmp
+    folder = Path(tmp.name)
+    ap_path, ar_path = folder / "FBL1H.txt", folder / "FBL5H.txt"
+    output_base, log_path = folder / "Conciliacao_ID757", folder / "processamento.log"
+
+    st.info(prepare_upload(ap, ap_path, "FBL1H / AP"))
+    st.info(prepare_upload(ar, ar_path, "FBL5H / AR"))
+    command = [sys.executable, "-u", str(ENGINE),
+               "--ap", str(ap_path), "--ar", str(ar_path),
+               "--data", analysis_date.strftime("%d/%m/%Y"),
+               "--saida", str(output_base)]
+    started = time.monotonic()
+    with log_path.open("wb") as logfile:
+        process = subprocess.run(command, stdout=logfile, stderr=subprocess.STDOUT,
+                                 cwd=str(ROOT), timeout=TIMEOUT, check=False)
+    st.session_state.log = tail_log(log_path)
+    if process.returncode != 0:
+        raise RuntimeError(f"Motor ID757 terminou com código {process.returncode}.\n\n{st.session_state.log}")
+    result = Path(str(output_base) + ".txt")
+    if not result.is_file() or result.stat().st_size == 0:
+        raise RuntimeError("TXT final ausente ou vazio.\n\n" + st.session_state.log)
+    st.session_state.result_path = str(result)
+    st.session_state.result_name = f"Conciliacao_ID757_{analysis_date:%Y%m%d}.txt"
+    st.session_state.duration = time.monotonic() - started
+
+
+for key in ("workdir", "result_path", "result_name", "log", "duration"):
+    if key not in st.session_state:
+        st.session_state[key] = None
 
 st.title("Conciliação Intercompany | ID757")
-st.write("Envie os relatórios SAP FBL1H e FBL5H, escolha a data-base e baixe o TXT consolidado.")
-st.divider()
-st.subheader("1. Importação dos arquivos SAP")
-c1, c2 = st.columns(2)
-with c1:
-    ap = st.file_uploader("FBL1H | Contas a Pagar (AP)", type=["txt"], key="ap")
+st.write("Envie **FBL1H** e **FBL5H** em TXT ou ZIP (um TXT por ZIP). As regras do motor original são preservadas.")
+st.warning("Em hospedagem pública, use apenas arquivos fictícios ou dados cuja utilização tenha sido autorizada.")
+st.subheader("1. Arquivos SAP")
+left, right = st.columns(2)
+with left:
+    ap = st.file_uploader("FBL1H | AP", type=["txt", "zip"], key="ap")
     if ap:
-        st.success(f"{ap.name} | {tamanho_legivel(ap.size)}")
-with c2:
-    ar = st.file_uploader("FBL5H | Contas a Receber (AR)", type=["txt"], key="ar")
+        st.caption(f"{ap.name} | {size_text(ap.size)} compactado/original")
+with right:
+    ar = st.file_uploader("FBL5H | AR", type=["txt", "zip"], key="ar")
     if ar:
-        st.success(f"{ar.name} | {tamanho_legivel(ar.size)}")
-st.divider()
-st.subheader("2. Data-base da conciliação")
-data_base = st.date_input("Data da análise", value=date.today(), format="DD/MM/YYYY")
-st.caption("As regras de FNE usam 30 dias, conforme o motor ID757 original.")
-st.divider()
-st.subheader("3. Executar processamento")
-st.write("O motor original faz leitura, padronização das NFs, agrupamento, conciliação e classificação.")
+        st.caption(f"{ar.name} | {size_text(ar.size)} compactado/original")
+st.subheader("2. Data-base")
+analysis_date = st.date_input("Data da análise", value=date.today(), format="DD/MM/YYYY")
+st.caption("Classificação FNE: limite de 30 dias, conforme conciliacao_id757.py.")
+st.subheader("3. Processamento")
 if st.button("Executar conciliação", type="primary", use_container_width=True):
-    if ap is None or ar is None:
-        st.error("Selecione os dois arquivos TXT.")
-    elif not SCRIPT_PROCESSAMENTO.is_file():
-        st.error("Não encontrei conciliacao_id757.py na mesma pasta do app.py.")
+    if not ap or not ar:
+        st.error("Envie os dois arquivos TXT ou ZIP.")
+    elif not ENGINE.is_file():
+        st.error("Arquivo conciliacao_id757.py não encontrado ao lado de app.py.")
     else:
-        with st.spinner("Processando conciliação. Aguarde..."):
+        with st.spinner("Extraindo arquivos e processando a conciliação..."):
             try:
-                executar(ap, ar, data_base)
+                run_engine(ap, ar, analysis_date)
             except subprocess.TimeoutExpired:
-                st.error("O processamento excedeu 30 minutos.")
+                st.error("Processamento excedeu 30 minutos.")
             except Exception as exc:
-                st.error("Falha no processamento.")
-                st.code(str(exc)[-LOG_LIMITE:], language="text")
+                st.error("Falha ao preparar ou processar os arquivos.")
+                st.code(str(exc)[-LOG_TAIL:], language="text")
 
-caminho = st.session_state.resultado
-if caminho and Path(caminho).is_file():
+result_path = st.session_state.result_path
+if result_path and Path(result_path).is_file():
     st.divider()
-    st.subheader("4. Resultado da conciliação")
-    st.success("Conciliação processada com sucesso!")
-    st.metric("Tamanho do TXT", tamanho_legivel(Path(caminho).stat().st_size))
-    if st.session_state.segundos is not None:
-        st.caption(f"Tempo de execução: {st.session_state.segundos:.1f} segundos")
-    # O Streamlit pode manter o download em RAM internamente, mesmo com arquivo em disco.
-    with open(caminho, "rb") as f:
-        st.download_button("Baixar conciliação TXT", data=f,
-                           file_name=st.session_state.nome_resultado,
-                           mime="text/plain", type="primary",
-                           use_container_width=True, on_click="ignore")
-    with st.expander("Visualizar log do processamento"):
-        st.code(st.session_state.log or "Nenhum log disponível.", language="text")
+    st.subheader("4. Resultado")
+    st.success("Conciliação concluída.")
+    st.metric("Tamanho do TXT", size_text(Path(result_path).stat().st_size))
+    st.caption(f"Tempo de processamento: {st.session_state.duration:.1f} segundos")
+    # Streamlit may still buffer the download in RAM. This is a hosting limitation.
+    with open(result_path, "rb") as result_file:
+        st.download_button("Baixar conciliação TXT", data=result_file,
+                           file_name=st.session_state.result_name,
+                           mime="text/plain", type="primary", use_container_width=True,
+                           on_click="ignore")
+    with st.expander("Log do processamento"):
+        st.code(st.session_state.log or "Sem mensagens.", language="text")
 
 st.divider()
-st.caption("Conciliação Intercompany ID757 | SAP FBL1H x FBL5H")
+st.caption("ID757 | SAP FBL1H x FBL5H | TXT ou ZIP")
