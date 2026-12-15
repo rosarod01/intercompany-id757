@@ -139,6 +139,18 @@ st.subheader("2. Data-base")
 analysis_date = st.date_input("Data da análise", value=date.today(), format="DD/MM/YYYY")
 st.caption("Classificação FNE: limite de 30 dias, conforme conciliacao_id757.py.")
 st.subheader("3. Processamento")
+st.markdown("""
+**O aplicativo executará automaticamente:**
+
+- Leitura dos arquivos FBL1H e FBL5H.
+- Tratamento dos números das notas fiscais.
+- Agrupamento dos documentos AP e AR.
+- Soma dos valores em moeda da empresa (`CURRVAL_10`).
+- Relacionamento entre as duas bases.
+- Cálculo das diferenças.
+- Aplicação das regras de conciliação ID757.
+- Geração do arquivo TXT final.
+""")
 if st.button("Executar conciliação", type="primary", use_container_width=True):
     if not ap or not ar:
         st.error("Envie os dois arquivos TXT ou ZIP.")
