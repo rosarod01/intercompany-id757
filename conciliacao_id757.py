@@ -1,213 +1,174 @@
 # -*- coding: utf-8 -*-
-"""
-=====================================================================
- CONCILIAÇÃO INTERCOMPANY AP x AR  -  Regras ID757
- Lê os TXT brutos do SAP (FBL1H / FBL5H) e gera a aba Conciliação em TXT.
----------------------------------------------------------------------
- Uso:
-   python conciliacao_id757.py
-   python conciliacao_id757.py --ap "C:\\pasta\\FBL5H.txt" --ar "C:\\pasta\\FBL1H.txt" --data 01/12/2026
+"""Streamlit ID757: upload TXT/ZIP, run the unchanged reconciliation engine."""
+import os
+import sys
+import time
+import zipfile
+import tempfile
+import subprocess
+from pathlib import Path
+from datetime import date
 
- Requisitos: pip install pandas
-=====================================================================
-"""
-import argparse, io, os, sys, time
-from datetime import datetime
-import numpy as np
-import pandas as pd
+import streamlit as st
 
-# =========================== CONFIGURAÇÃO ===========================
-PASTA      = os.path.dirname(os.path.abspath(__file__))
-ARQ_1      = os.path.join(PASTA, "FBL1H.txt")   # o script detecta sozinho
-ARQ_2      = os.path.join(PASTA, "FBL5H.txt")   # qual arquivo é AP e qual é AR
-DATA_BASE  = None        # None = hoje | ou "01/12/2026"
-DIAS_FNE   = 30          # Regra 1: RV com mais de 30 dias = Meses anteriores
-SEPARADOR  = "\t"        # "\t" = TAB (padrão TXT) | ";" se preferir
-DECIMAL    = ","         # vírgula decimal (padrão BR)
-ENCODING   = "utf-8-sig" # "cp1252" se o sistema que lê o TXT exigir ANSI
-# ====================================================================
-
-# Colunas-chave (nome exato do cabeçalho SAP)
-C_DOC, C_REF, C_TIPO = "DocumentNo (BELNR)", "Reference (XBLNR)", "Doc. Type (BLART)"
-C_VAL, C_PST = "Company Code Currency Value (CURRVAL_10)", "Pstng Date (BUDAT)"
-C_FORN, C_CLI = "Supplier (LIFNR)", "Customer (KUNNR)"
-DATAS = ["Pstng Date (BUDAT)", "Doc. Date (BLDAT)", " (NETDT)"]
-
-# Colunas da saída (mesma ordem da aba Conciliação aprovada)
-COLS = ["CoCd (BUKRS)", C_DOC, C_TIPO, C_FORN, "Name 1 (LFA1_MCOD1)", C_REF, C_PST,
-        " (NETDT)", "Doc. Date (BLDAT)", "Crcy (WAERS)", C_VAL, "Text (SGTXT)",
-        "Branch (FILKD)", "NF FBL1H", "Qtd Docs AP", "valor FBL1H", "Customer - AR",
-        "FBL5H.Doc. Type", "NF FBL5H", "Qtd Docs AR", "valor FBL5H", "DIF - (1H_5H)",
-        "DocumentNo - AR", "FBL5H.Pstng Date", "Dias (Data Base - Pstng AR)", "Status Analise"]
+st.set_page_config(page_title="Conciliação Intercompany ID757", page_icon="📊", layout="wide")
+ROOT = Path(__file__).resolve().parent
+ENGINE = ROOT / "conciliacao_id757.py"
+CHUNK = 1024 * 1024
+MAX_UNCOMPRESSED_MB = 1200  # per file, adjustable for authorized environments
+MAX_RATIO = 250
+TIMEOUT = 1800
+LOG_TAIL = 30000
 
 
-def log(msg):
-    print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
+def size_text(n):
+    return f"{n / (1024 ** 3):.2f} GB" if n >= 1024 ** 3 else f"{n / (1024 ** 2):.2f} MB"
 
 
-# --------------------------------------------------------------------
-# 1) LEITURA DO TXT SAP
-#    - acha a linha de cabeçalho (pode haver linhas antes)
-#    - números no padrão BR (1.234,56) e datas dd.mm.aaaa
-# --------------------------------------------------------------------
-def ler_txt(caminho):
-    raw = open(caminho, "rb").read()
-    for enc in ("utf-8-sig", "utf-16", "cp1252"):
-        try:
-            txt = raw.decode(enc)
-            if C_DOC in txt:
+def tail_log(path):
+    if not path.exists():
+        return "Log indisponível."
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(0, f.tell() - LOG_TAIL))
+        return f.read().decode("utf-8", errors="replace")
+
+
+def copy_limited(source, dest, limit_bytes):
+    total = 0
+    with dest.open("wb") as out:
+        while True:
+            block = source.read(CHUNK)
+            if not block:
                 break
-        except UnicodeError:
-            continue
+            total += len(block)
+            if total > limit_bytes:
+                raise ValueError(f"Arquivo descompactado excede {size_text(limit_bytes)}.")
+            out.write(block)
+    return total
+
+
+def prepare_upload(upload, dest, label):
+    """Extract one TXT from a ZIP, or copy TXT, without getvalue()."""
+    limit = MAX_UNCOMPRESSED_MB * 1024 * 1024
+    upload.seek(0)
+    try:
+        if upload.name.lower().endswith(".zip"):
+            with zipfile.ZipFile(upload) as archive:
+                candidates = [i for i in archive.infolist()
+                              if not i.is_dir() and i.filename.lower().endswith(".txt")
+                              and not Path(i.filename).name.startswith("__MACOSX")]
+                if len(candidates) != 1:
+                    raise ValueError(f"{label}: ZIP deve conter exatamente um TXT (encontrados: {len(candidates)}).")
+                info = candidates[0]
+                if info.flag_bits & 0x1:
+                    raise ValueError(f"{label}: ZIP protegido por senha não é aceito.")
+                if info.file_size > limit:
+                    raise ValueError(f"{label}: TXT excede {MAX_UNCOMPRESSED_MB} MB após descompactar.")
+                if info.file_size > MAX_RATIO * max(1, info.compress_size):
+                    raise ValueError(f"{label}: taxa de compactação incomum; arquivo recusado por segurança.")
+                with archive.open(info) as source:
+                    n = copy_limited(source, dest, limit)
+                return f"{label}: ZIP extraído ({size_text(n)} de TXT)."
+        elif upload.name.lower().endswith(".txt"):
+            n = copy_limited(upload, dest, limit)
+            return f"{label}: TXT recebido ({size_text(n)})."
+        else:
+            raise ValueError(f"{label}: envie .txt ou .zip.")
+    except (zipfile.BadZipFile, EOFError) as exc:
+        raise ValueError(f"{label}: ZIP inválido ou incompleto.") from exc
+    finally:
+        upload.seek(0)
+
+
+def clear_previous():
+    folder = st.session_state.get("workdir")
+    if folder is not None:
+        folder.cleanup()
+    for key in ("workdir", "result_path", "result_name", "log", "duration"):
+        st.session_state[key] = None
+
+
+def run_engine(ap, ar, analysis_date):
+    clear_previous()
+    tmp = tempfile.TemporaryDirectory(prefix="id757_")
+    st.session_state.workdir = tmp
+    folder = Path(tmp.name)
+    ap_path, ar_path = folder / "FBL1H.txt", folder / "FBL5H.txt"
+    output_base, log_path = folder / "Conciliacao_ID757", folder / "processamento.log"
+
+    st.info(prepare_upload(ap, ap_path, "FBL1H / AP"))
+    st.info(prepare_upload(ar, ar_path, "FBL5H / AR"))
+    command = [sys.executable, "-u", str(ENGINE),
+               "--ap", str(ap_path), "--ar", str(ar_path),
+               "--data", analysis_date.strftime("%d/%m/%Y"),
+               "--saida", str(output_base)]
+    started = time.monotonic()
+    with log_path.open("wb") as logfile:
+        process = subprocess.run(command, stdout=logfile, stderr=subprocess.STDOUT,
+                                 cwd=str(ROOT), timeout=TIMEOUT, check=False)
+    st.session_state.log = tail_log(log_path)
+    if process.returncode != 0:
+        raise RuntimeError(f"Motor ID757 terminou com código {process.returncode}.\n\n{st.session_state.log}")
+    result = Path(str(output_base) + ".txt")
+    if not result.is_file() or result.stat().st_size == 0:
+        raise RuntimeError("TXT final ausente ou vazio.\n\n" + st.session_state.log)
+    st.session_state.result_path = str(result)
+    st.session_state.result_name = f"Conciliacao_ID757_{analysis_date:%Y%m%d}.txt"
+    st.session_state.duration = time.monotonic() - started
+
+
+for key in ("workdir", "result_path", "result_name", "log", "duration"):
+    if key not in st.session_state:
+        st.session_state[key] = None
+
+st.title("Conciliação Intercompany | ID757")
+st.write("Envie **FBL1H** e **FBL5H** em TXT ou ZIP (um TXT por ZIP). As regras do motor original são preservadas.")
+st.warning("Em hospedagem pública, use apenas arquivos fictícios ou dados cuja utilização tenha sido autorizada.")
+st.subheader("1. Arquivos SAP")
+left, right = st.columns(2)
+with left:
+    ap = st.file_uploader("FBL1H | AP", type=["txt", "zip"], key="ap")
+    if ap:
+        st.caption(f"{ap.name} | {size_text(ap.size)} compactado/original")
+with right:
+    ar = st.file_uploader("FBL5H | AR", type=["txt", "zip"], key="ar")
+    if ar:
+        st.caption(f"{ar.name} | {size_text(ar.size)} compactado/original")
+st.subheader("2. Data-base")
+analysis_date = st.date_input("Data da análise", value=date.today(), format="DD/MM/YYYY")
+st.caption("Classificação FNE: limite de 30 dias, conforme conciliacao_id757.py.")
+st.subheader("3. Processamento")
+if st.button("Executar conciliação", type="primary", use_container_width=True):
+    if not ap or not ar:
+        st.error("Envie os dois arquivos TXT ou ZIP.")
+    elif not ENGINE.is_file():
+        st.error("Arquivo conciliacao_id757.py não encontrado ao lado de app.py.")
     else:
-        sys.exit(f"ERRO: cabeçalho '{C_DOC}' não encontrado em {caminho}")
+        with st.spinner("Extraindo arquivos e processando a conciliação..."):
+            try:
+                run_engine(ap, ar, analysis_date)
+            except subprocess.TimeoutExpired:
+                st.error("Processamento excedeu 30 minutos.")
+            except Exception as exc:
+                st.error("Falha ao preparar ou processar os arquivos.")
+                st.code(str(exc)[-LOG_TAIL:], language="text")
 
-    linhas = txt.splitlines()
-    ini = next(i for i, l in enumerate(linhas) if C_DOC in l)
-    df = pd.read_csv(io.StringIO("\n".join(linhas[ini:])), sep="\t", dtype=str,
-                     keep_default_na=False, quoting=3)
-    df.columns = [c.strip() if c.strip() else c for c in df.columns]
-    if " (NETDT)" not in df.columns:            # SAP às vezes perde o espaço
-        df = df.rename(columns={"(NETDT)": " (NETDT)"})
-    df = df[df[C_DOC].str.strip() != ""]          # remove linhas de total/vazias
-    return df
+result_path = st.session_state.result_path
+if result_path and Path(result_path).is_file():
+    st.divider()
+    st.subheader("4. Resultado")
+    st.success("Conciliação concluída.")
+    st.metric("Tamanho do TXT", size_text(Path(result_path).stat().st_size))
+    st.caption(f"Tempo de processamento: {st.session_state.duration:.1f} segundos")
+    # Streamlit may still buffer the download in RAM. This is a hosting limitation.
+    with open(result_path, "rb") as result_file:
+        st.download_button("Baixar conciliação TXT", data=result_file,
+                           file_name=st.session_state.result_name,
+                           mime="text/plain", type="primary", use_container_width=True,
+                           on_click="ignore")
+    with st.expander("Log do processamento"):
+        st.code(st.session_state.log or "Sem mensagens.", language="text")
 
-
-def num_br(s):
-    s = s.str.strip().str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
-    neg = s.str.endswith("-")                     # SAP pode mandar "123,45-"
-    s = s.str.rstrip("-")
-    v = pd.to_numeric(s, errors="coerce").fillna(0)
-    return np.where(neg, -v, v)
-
-
-# --------------------------------------------------------------------
-# 2) fxFormatarNF: "1234-1" -> "000001234-001" | vazio -> Backlog
-# --------------------------------------------------------------------
-def formatar_nf(s, rotulo_vazio):
-    s = s.str.strip()
-    p = s.str.split("-", n=1, expand=True).reindex(columns=[0, 1]).fillna("")
-    nf = p[0].str.zfill(9) + "-" + p[1].str.zfill(3)
-    return nf.where(nf != "000000000-000", rotulo_vazio)
-
-
-def preparar(df, rotulo):
-    df = df.copy()
-    df["DocNum"] = pd.to_numeric(df[C_DOC].str.strip(), errors="coerce")
-    df["Valor"] = num_br(df[C_VAL])
-    df["NF"] = formatar_nf(df[C_REF], rotulo)
-    for c in DATAS:
-        if c in df.columns:
-            df[c] = pd.to_datetime(df[c].str.strip(), format="%d.%m.%Y", errors="coerce")
-    return df
-
-
-# --------------------------------------------------------------------
-# 3) Agrupa por NF (valorFBL1N / valorFBL5N):
-#    soma arredondada a 1 casa + dados do menor DocumentNo
-# --------------------------------------------------------------------
-def agrupar(df):
-    df = df.sort_values("DocNum", kind="stable")
-    g = df.drop_duplicates("NF", keep="first").set_index("NF")
-    g["soma"] = df.groupby("NF")["Valor"].sum().round(1)
-    g["qtd"] = df.groupby("NF").size()
-    return g.reset_index()
-
-
-# --------------------------------------------------------------------
-# 4) Regras de status (macro PASSO005)
-# --------------------------------------------------------------------
-def aplicar_regras(m, data_base):
-    ap = m["valor FBL1H"].fillna(0)
-    ar = m["valor FBL5H"].fillna(0)
-    dif = m["DIF - (1H_5H)"].fillna(0)
-    rv = m["FBL5H.Doc. Type"].fillna("").str.strip().eq("RV")
-    dias = (data_base - m["FBL5H.Pstng Date"]).dt.days
-    m["Dias (Data Base - Pstng AR)"] = dias
-
-    condicoes = [
-        # Regra 1: só existe AR
-        (ap == 0) & (ar != 0) & rv & (dias > DIAS_FNE),
-        (ap == 0) & (ar != 0) & rv,
-        (ap == 0) & (ar != 0),
-        # Regra 2: nenhum lado com saldo
-        (ap == 0),
-        # Regra 3: só existe AP
-        (ar == 0) & m["NF FBL1H"].eq("Backlog Carteira AP"),
-        (ar == 0) & (ap > 0),
-        (ar == 0),
-        # Regra 4: os dois lados
-        dif.abs() < 0.01,
-    ]
-    status = [
-        "FNE | Meses anteriores |", "FNE | Mes Corrente |", "Backlog de carteira",
-        " NF Estornada",
-        "Backlog de carteira", "Devolução em aberto", "Contas a pagar em aberto",
-        "Aguardando recebimento | Pagamento",
-    ]
-    m["Status Analise"] = np.select(condicoes, status, "Diferença de Preço")
-    return m
-
-
-# ============================== MAIN ===============================
-def main():
-    pa = argparse.ArgumentParser()
-    pa.add_argument("--ap"); pa.add_argument("--ar"); pa.add_argument("--data")
-    pa.add_argument("--saida")
-    a = pa.parse_args()
-    t0 = time.time()
-
-    db = a.data or DATA_BASE
-    data_base = pd.Timestamp(datetime.strptime(db, "%d/%m/%Y")) if db else pd.Timestamp.today().normalize()
-
-    # Lê os dois arquivos e identifica AP (tem Supplier) e AR (tem Customer)
-    ap = ar = None
-    for f in [a.ap or ARQ_1, a.ar or ARQ_2]:
-        log(f"Lendo {os.path.basename(f)} ...")
-        d = ler_txt(f)
-        if C_FORN in d.columns:
-            ap = d; log(f"  -> AP (fornecedor): {len(d):,} linhas")
-        elif C_CLI in d.columns:
-            ar = d; log(f"  -> AR (cliente): {len(d):,} linhas")
-    if ap is None or ar is None:
-        sys.exit("ERRO: não foi possível identificar AP (Supplier) e AR (Customer) nos arquivos.")
-
-    ap = preparar(ap, "Backlog Carteira AP")
-    ar = preparar(ar, "Backlog Carteira AR")
-
-    log("Agrupando por NF e cruzando ...")
-    g1, g5 = agrupar(ap), agrupar(ar)
-    A = g1.rename(columns={"NF": "NF FBL1H", "soma": "valor FBL1H", "qtd": "Qtd Docs AP"})
-    A[C_DOC] = A["DocNum"]
-    A[C_VAL] = pd.to_numeric(A["Valor"])
-    B = g5[["NF", "DocNum", C_CLI, C_TIPO, C_PST, "soma", "qtd"]].rename(columns={
-        "NF": "NF FBL5H", "DocNum": "DocumentNo - AR", C_CLI: "Customer - AR",
-        C_TIPO: "FBL5H.Doc. Type", C_PST: "FBL5H.Pstng Date",
-        "soma": "valor FBL5H", "qtd": "Qtd Docs AR"})
-    m = A.merge(B, left_on="NF FBL1H", right_on="NF FBL5H", how="outer")
-    m["DIF - (1H_5H)"] = (m["valor FBL1H"] + m["valor FBL5H"]).round(0)
-
-    m = aplicar_regras(m, data_base)
-    for c in COLS:
-        if c not in m.columns:
-            m[c] = ""
-    m = m.sort_values(["Status Analise", "NF FBL1H", "NF FBL5H"])[COLS]
-
-    # Inteiros sem ".0" (documentos, quantidades, dias)
-    for c in [C_DOC, "DocumentNo - AR", "Qtd Docs AP", "Qtd Docs AR", "Dias (Data Base - Pstng AR)"]:
-        m[c] = pd.to_numeric(m[c], errors="coerce").astype("Int64")
-
-    # Resumo no console
-    print("\n" + m["Status Analise"].value_counts().to_string() + f"\nTOTAL NFs: {len(m):,}\n")
-
-    # ---------------- Saída: somente TXT da aba Conciliação ----------------
-    nome = a.saida or os.path.join(PASTA, f"Conciliacao_ID757_")
-    log("Gravando TXT ...")
-    m.to_csv(nome + ".txt", sep=SEPARADOR, decimal=DECIMAL, index=False,
-             encoding=ENCODING, date_format="%d/%m/%Y")
-    log(f"TXT gerado: {nome}.txt")
-    log(f"Concluído em {time.time() - t0:,.0f}s")
-
-
-if __name__ == "__main__":
-    main()
+st.divider()
+st.caption("ID757 | SAP FBL1H x FBL5H | TXT ou ZIP")
